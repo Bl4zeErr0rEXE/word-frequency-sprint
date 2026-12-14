@@ -13,12 +13,12 @@
 // pair identifies a word of up to twelve letters exactly and compares
 // in lexicographic order. Words are counted in an open-addressing hash
 // table keyed by that pair (plus length, plus a full byte comparison
-// for words longer than twelve letters), so no strings are built until
-// the final ten lines are written. The scan runs in its own function
-// with no nested closures, over a copy of the input with a sentinel
-// byte at the end; extraction is a separate function that walks only
-// the occupied slots.
-import fs from 'node:fs';
+// for words longer than twelve letters), sized from the input length,
+// so no strings are built until the final ten lines are written. The
+// scan runs in its own function with no nested closures, directly over
+// the read buffer; extraction keeps the best ten slots in one pass
+// over the occupied slots.
+const fs = process.getBuiltinModule ? process.getBuiltinModule('node:fs') : (await import('node:fs')).default;
 
 function wordCmp(P1, P2, LEN, START, buf, a, b) {
   if (P1[a] !== P1[b]) return P1[a] < P1[b] ? -1 : 1;
@@ -52,7 +52,8 @@ function skipTail(buf, i, n) {
 }
 
 function scanWords(buf, n) {
-  let cap = 1 << 18;
+  let cap = 1 << 15;
+  while (cap * 16 < n && cap < (1 << 19)) cap <<= 1;
   let mask = cap - 1;
   let P1 = new Int32Array(cap);
   let P2 = new Int32Array(cap);
@@ -95,14 +96,12 @@ function scanWords(buf, n) {
       }
     }
 
-    let h = Math.imul(p1 ^ Math.imul(p2, 0x9e3779b1) ^ len, 0x85ebca6b);
+    let h = len <= 6 ? Math.imul(p1 ^ len, 0x85ebca6b) : Math.imul(p1 ^ Math.imul(p2, 0x9e3779b1) ^ len, 0x85ebca6b);
     if (len > 12) {
       const mid = (len >> 1) < 12 ? 12 : len >> 1;
       h ^= buf[s + 12] | (buf[s + len - 2] << 8) | (buf[s + mid] << 16) | (buf[s + len - 1] << 24);
       h = Math.imul(h, 0x27d4eb2f);
     }
-    h ^= h >>> 16;
-    h = Math.imul(h, 0x85ebca6b);
     h ^= h >>> 13;
 
     let idx = h & mask;
@@ -130,14 +129,12 @@ function scanWords(buf, n) {
             const qlen = oLEN[q];
             if (qlen === 0) continue;
             const qp1 = oP1[q], qp2 = oP2[q], qs = oSTART[q];
-            let qh = Math.imul(qp1 ^ Math.imul(qp2, 0x9e3779b1) ^ qlen, 0x85ebca6b);
+            let qh = qlen <= 6 ? Math.imul(qp1 ^ qlen, 0x85ebca6b) : Math.imul(qp1 ^ Math.imul(qp2, 0x9e3779b1) ^ qlen, 0x85ebca6b);
             if (qlen > 12) {
               const qmid = (qlen >> 1) < 12 ? 12 : qlen >> 1;
               qh ^= buf[qs + 12] | (buf[qs + qlen - 2] << 8) | (buf[qs + qmid] << 16) | (buf[qs + qlen - 1] << 24);
               qh = Math.imul(qh, 0x27d4eb2f);
             }
-            qh ^= qh >>> 16;
-            qh = Math.imul(qh, 0x85ebca6b);
             qh ^= qh >>> 13;
             let qidx = qh & mask;
             while (LEN[qidx] !== 0) qidx = (qidx + 1) & mask;
@@ -175,52 +172,32 @@ function scanWords(buf, n) {
 
 function buildOutput(buf, t) {
   const { P1, P2, LEN, CNT, START, occ, size } = t;
-  const topCounts = [];
+  // Single pass: keep the best ten slots ordered by count desc, word asc.
+  const best = new Int32Array(10);
+  let bn = 0;
   for (let o = 0; o < size; o++) {
-    const c = CNT[occ[o]];
-    if (topCounts.length === 10 && c <= topCounts[9]) continue;
-    let j = topCounts.length;
-    topCounts.push(c);
-    while (j > 0 && topCounts[j - 1] < c) {
-      topCounts[j] = topCounts[j - 1];
+    const slot = occ[o];
+    const c = CNT[slot];
+    if (bn === 10) {
+      const worst = best[9];
+      const wc = CNT[worst];
+      if (c < wc) continue;
+      if (c === wc && wordCmp(P1, P2, LEN, START, buf, slot, worst) >= 0) continue;
+    }
+    let j = bn < 10 ? bn++ : 9;
+    while (j > 0) {
+      const prev = best[j - 1];
+      const pc = CNT[prev];
+      if (pc > c || (pc === c && wordCmp(P1, P2, LEN, START, buf, prev, slot) < 0)) break;
+      best[j] = prev;
       j--;
     }
-    topCounts[j] = c;
-    if (topCounts.length > 10) topCounts.length = 10;
+    best[j] = slot;
   }
-  const threshold = topCounts.length === 10 ? topCounts[9] : 0;
-
-  let chosen;
-  if (threshold === 0) {
-    chosen = Array.from(occ.subarray(0, size));
-    chosen.sort((a, b) => CNT[b] - CNT[a] || wordCmp(P1, P2, LEN, START, buf, a, b));
-  } else {
-    const above = [];
-    const tiedBest = [];
-    for (let o = 0; o < size; o++) {
-      const slot = occ[o];
-      const c = CNT[slot];
-      if (c > threshold) {
-        above.push(slot);
-      } else if (c === threshold) {
-        if (tiedBest.length === 10 && wordCmp(P1, P2, LEN, START, buf, slot, tiedBest[9]) >= 0) continue;
-        let j = tiedBest.length;
-        tiedBest.push(slot);
-        while (j > 0 && wordCmp(P1, P2, LEN, START, buf, tiedBest[j - 1], slot) > 0) {
-          tiedBest[j] = tiedBest[j - 1];
-          j--;
-        }
-        tiedBest[j] = slot;
-        if (tiedBest.length > 10) tiedBest.length = 10;
-      }
-    }
-    above.sort((a, b) => CNT[b] - CNT[a] || wordCmp(P1, P2, LEN, START, buf, a, b));
-    chosen = above.concat(tiedBest.slice(0, Math.max(0, 10 - above.length)));
-  }
-
   let out = '';
-  for (const slot of chosen) {
-    out += Buffer.from(buf.buffer, START[slot], LEN[slot]).toString('latin1') + ' ' + CNT[slot] + '\n';
+  for (let o = 0; o < bn; o++) {
+    const slot = best[o];
+    out += buf.toString('latin1', START[slot], START[slot] + LEN[slot]) + ' ' + CNT[slot] + '\n';
   }
   return out;
 }
@@ -229,11 +206,13 @@ const inputDir = process.env.MAKEFUN_INPUT_DIR || '/input';
 const outputDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 const names = fs.readdirSync(inputDir);
 const inName = names.find((name) => name.endsWith('.in')) ?? names[0];
-const raw = fs.readFileSync(inputDir + '/' + inName);
-const buf = new Uint8Array(raw.length + 1);
-buf.set(raw);
-buf[raw.length] = 0;
-const table = scanWords(buf, raw.length);
+const buf = fs.readFileSync(inputDir + '/' + inName);
+const table = scanWords(buf, buf.length);
 const out = buildOutput(buf, table);
-fs.mkdirSync(outputDir, { recursive: true });
-fs.writeFileSync(outputDir + '/' + inName.replace(/\.in$/, '.out'), out);
+const outPath = outputDir + '/' + inName.replace(/\.in$/, '.out');
+try {
+  fs.writeFileSync(outPath, out);
+} catch {
+  fs.mkdirSync(outputDir, { recursive: true });
+  fs.writeFileSync(outPath, out);
+}
